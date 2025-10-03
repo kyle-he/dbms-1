@@ -1,0 +1,183 @@
+--- /tmp/postgresql-17.4/src/include/access/nbtree.h	2025-02-17 21:11:21.000000000 +0000
++++ /home/ubuntu/postgresql-17.4/src/include/access/nbtree.h	2025-10-03 00:22:44.722826632 +0000
+@@ -1329,4 +1329,11 @@
+ 								 struct IndexInfo *indexInfo);
+ extern void _bt_parallel_build_main(dsm_segment *seg, shm_toc *toc);
+ 
++/*
++ * GUC variables for B-Tree optimizations
++ */
++extern bool btree_leaf_prefetch;
++extern bool btree_binsrch_linear;
++extern int btree_binsrch_linear_threshold;
++
+ #endif							/* NBTREE_H */
+--- /tmp/postgresql-17.4/src/backend/access/nbtree/nbtutils.c	2025-02-17 21:11:21.000000000 +0000
++++ /home/ubuntu/postgresql-17.4/src/backend/access/nbtree/nbtutils.c	2025-10-03 00:23:11.894827230 +0000
+@@ -29,6 +29,13 @@
+ #include "utils/memutils.h"
+ #include "utils/rel.h"
+ 
++/*
++ * GUC variables for B-Tree optimizations
++ */
++bool		btree_leaf_prefetch = false;
++bool		btree_binsrch_linear = false;
++int			btree_binsrch_linear_threshold = 4;
++
+ #define LOOK_AHEAD_REQUIRED_RECHECKS 	3
+ #define LOOK_AHEAD_DEFAULT_DISTANCE 	5
+ 
+--- /tmp/postgresql-17.4/src/backend/access/nbtree/nbtsearch.c	2025-02-17 21:11:21.000000000 +0000
++++ /home/ubuntu/postgresql-17.4/src/backend/access/nbtree/nbtsearch.c	2025-10-03 00:27:44.702833235 +0000
+@@ -367,6 +367,62 @@
+ 		return low;
+ 
+ 	/*
++	 * Linear scan shortcut for tiny leaf pages.
++	 *
++	 * When enabled and we have a small number of items on a leaf page,
++	 * use a simple linear scan instead of binary search. This can be
++	 * faster for very small pages due to reduced branch misprediction
++	 * and simpler loop overhead.
++	 */
++	if (btree_binsrch_linear && P_ISLEAF(opaque))
++	{
++		int			nitems = high - low + 1;
++
++		if (nitems >= 2 && nitems <= btree_binsrch_linear_threshold)
++		{
++			OffsetNumber off;
++			int32		cmpval_linear = key->nextkey ? 0 : 1;
++
++			/*
++			 * For forward scans (backward=false), find first item >= key
++			 * (or > key if nextkey=true).
++			 */
++			if (!key->backward)
++			{
++				for (off = low; off <= high; off++)
++				{
++					result = _bt_compare(rel, key, page, off);
++					if (result >= cmpval_linear)
++					{
++						/* Found first item >= key (or > key) */
++						return off;
++					}
++				}
++				/* All items < key (or <= key), return past end */
++				return OffsetNumberNext(high);
++			}
++			else
++			{
++				/*
++				 * For backward scans, find last item < key (or <= key if
++				 * nextkey=true).
++				 */
++				for (off = high; off >= low; off--)
++				{
++					result = _bt_compare(rel, key, page, off);
++					if (result < cmpval_linear)
++					{
++						/* Found last item < key (or <= key) */
++						return off;
++					}
++				}
++				/* All items >= key (or > key), return before start */
++				return OffsetNumberPrev(low);
++			}
++		}
++	}
++
++	/*
+ 	 * Binary search to find the first key on the page >= scan key, or first
+ 	 * key > scankey when nextkey is true.
+ 	 *
+@@ -1937,6 +1993,30 @@
+ 		so->currPos.itemIndex = MaxTIDsPerBTreePage - 1;
+ 	}
+ 
++	/*
++	 * Leaf-page lookahead prefetch optimization.
++	 * 
++	 * If enabled, we prefetch the next sibling leaf page while processing
++	 * the current page. This overlaps I/O with CPU work, reducing latency
++	 * for range scans that step across many leaf pages.
++	 */
++	if (btree_leaf_prefetch && P_ISLEAF(opaque) && pstate.continuescan)
++	{
++		BlockNumber nextblk;
++
++		/* Determine next block based on scan direction */
++		if (ScanDirectionIsForward(dir))
++			nextblk = opaque->btpo_next;
++		else
++			nextblk = opaque->btpo_prev;
++
++		/* Only prefetch if there is a valid next page */
++		if (BlockNumberIsValid(nextblk) && nextblk != P_NONE)
++		{
++			PrefetchBuffer(scan->indexRelation, MAIN_FORKNUM, nextblk);
++		}
++	}
++
+ 	return (so->currPos.firstItem <= so->currPos.lastItem);
+ }
+ 
+--- /tmp/postgresql-17.4/src/backend/utils/misc/guc_tables.c	2025-02-17 21:11:21.000000000 +0000
++++ /home/ubuntu/postgresql-17.4/src/backend/utils/misc/guc_tables.c	2025-10-03 00:26:22.586831428 +0000
+@@ -28,6 +28,7 @@
+ 
+ #include "access/commit_ts.h"
+ #include "access/gin.h"
++#include "access/nbtree.h"
+ #include "access/slru.h"
+ #include "access/toast_compression.h"
+ #include "access/twophase.h"
+@@ -2026,6 +2027,28 @@
+ 		NULL, NULL, NULL
+ 	},
+ 
++	{
++		{"btree_leaf_prefetch", PGC_USERSET, DEVELOPER_OPTIONS,
++			gettext_noop("Enables leaf-page lookahead prefetch in B-tree index scans."),
++			NULL,
++			GUC_NOT_IN_SAMPLE
++		},
++		&btree_leaf_prefetch,
++		false,
++		NULL, NULL, NULL
++	},
++
++	{
++		{"btree_binsrch_linear", PGC_USERSET, DEVELOPER_OPTIONS,
++			gettext_noop("Enables linear scan for tiny leaf pages in B-tree indexes."),
++			NULL,
++			GUC_NOT_IN_SAMPLE
++		},
++		&btree_binsrch_linear,
++		false,
++		NULL, NULL, NULL
++	},
++
+ 	/* End-of-list marker */
+ 	{
+ 		{NULL, 0, 0, NULL, NULL}, NULL, false, NULL, NULL, NULL
+@@ -3653,6 +3676,17 @@
+ 		NULL, NULL, NULL
+ 	},
+ 
++	{
++		{"btree_binsrch_linear_threshold", PGC_USERSET, DEVELOPER_OPTIONS,
++			gettext_noop("Sets the maximum number of items for linear scan in B-tree leaf pages."),
++			NULL,
++			GUC_NOT_IN_SAMPLE
++		},
++		&btree_binsrch_linear_threshold,
++		4, 1, 32,
++		NULL, NULL, NULL
++	},
++
+ 	/* End-of-list marker */
+ 	{
+ 		{NULL, 0, 0, NULL, NULL}, NULL, 0, 0, 0, NULL, NULL, NULL
